@@ -1,4 +1,16 @@
-# Song Recommender App
-Created using React.js, Django and Last.fm API. Search bar allowing users to enter songs and artists to find similar ones using Last.fm API's similarity finder. In my opinion, Last.fm gives great recommendations, however it is hard to access these recommendations without creating an account and creating several playlists that have their recommended songs for you inside. This application allows all users to find similar songs using Last.fm without creating an account or using their services.
+# Kin
 
-Access at <https://kurtisz18.github.io/music-recommender/>. It can take a minute for the first query to load as the backend will become inactive without continuous usage.
+Discover songs through related artists and genres. React + Django, with personal ratings saved in your browser.
+
+## Local setup
+
+Requires Node 24 and Python 3.11+. Copy `.env.example` to `.env` if it doesn't exist.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python manage.py runserver
+```
+
+In another terminal: `npm ci` then `npm start`. Open `http://localhost:3100`.

@@ -1,97 +1,99 @@
+"""Provider adapters. Cache metadata only; never download preview audio."""
+
+import re
+import unicodedata
+from urllib.parse import urlencode, urlparse
+
 import requests
-import logging
-from typing import Dict, List, Optional
 from django.conf import settings
+from django.core.cache import cache
 
-logger = logging.getLogger(__name__)
 
-class LastFMClient:
-    BASE_URL = "http://ws.audioscrobbler.com/2.0/"
-    
-    def __init__(self):
-        self.api_key = settings.LASTFM_API_KEY
-        
-    def _make_request(self, method: str, params: Dict) -> Dict:
-        try:
-            params.update({
-                'method': method,
-                'api_key': self.api_key,
-                'format': 'json'
-            })
-            
-            logger.debug(f"Making Last.fm API request: {method} with params: {params}")
-            response = requests.get(self.BASE_URL, params=params)
-            response.raise_for_status()
-            return response.json()
-            
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Last.fm API request failed: {str(e)}")
-            raise
-    
-    def search_track(self, query: str, limit: int = 1) -> Dict:
-        try:
-            search_params = {
-                'track': query,
-                'limit': 1
-            }
-            search_result = self._make_request('track.search', search_params)
-            tracks = search_result.get('results', {}).get('trackmatches', {}).get('track', [])
-            
-            if not tracks:
-                logger.debug(f"No tracks found for query: {query}")
-                return {}
-                
-            first_track = tracks[0]
-            
-            track_info_params = {
-                'track': first_track['name'],
-                'artist': first_track['artist'],
-            }
-            
-            track_info = self._make_request('track.getInfo', track_info_params)
-            return track_info.get('track', {})
-            
-        except Exception as e:
-            logger.error(f"Error in search_track: {str(e)}")
-            return {}
-            
-    def get_similar_tracks(self, artist: str, track: str, limit: int = 12) -> List[Dict]:
-        try:
-            params = {
-                'artist': artist,
-                'track': track,
-                'limit': limit
-            }
-            
-            result = self._make_request('track.getSimilar', params)
-            return result.get('similartracks', {}).get('track', [])
-            
-        except Exception as e:
-            logger.error(f"Error in get_similar_tracks: {str(e)}")
-            return []
-        
-    def search_artist(self, query: str, limit: int = 1) -> Dict:
-        try:
-            search_result = self._make_request('artist.search', {'artist': query, 'limit': 1})
-            artists = search_result.get('results', {}).get('artistmatches', {}).get('artist', [])
-            
-            if not artists:
-                return {}
-                
-            first_artist = artists[0]
-            artist_info = self._make_request('artist.getInfo', {'artist': first_artist['name']})
-            return artist_info.get('artist', {})
-        except Exception as e:
-            logger.error(f"Error in search_artist: {str(e)}")
-            return {}
-    
-    def get_similar_artists(self, artist: str, limit: int = 12) -> List[Dict]:
-        try:
-            result = self._make_request('artist.getSimilar', {
-                'artist': artist,
-                'limit': limit
-            })
-            return result.get('similarartists', {}).get('artist', [])
-        except Exception as e:
-            logger.error(f"Error in get_similar_artists: {str(e)}")
-            return []
+class ProviderError(Exception):
+    def __init__(self, message, status=502):
+        super().__init__(message)
+        self.status = status
+
+
+def fetch_json(url, params):
+    try:
+        response = requests.get(url, params=params, timeout=(3, 8))
+        if response.status_code == 429:
+            raise ProviderError(
+                "The music provider is rate limiting requests. Please wait and try again.",
+                429,
+            )
+        if response.status_code == 404:
+            raise ProviderError(
+                "This recording was not found by the music provider.", 404
+            )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("Expected an object")
+        return data
+    except (requests.RequestException, ValueError):
+        # Requests exceptions can contain URLs with API keys. Never expose them.
+        raise ProviderError(
+            "The music provider is unavailable. Please try again shortly."
+        ) from None
+
+
+def safe_url(value, domain):
+    if not isinstance(value, str):
+        return ""
+    parsed = urlparse(value)
+    host = parsed.hostname or ""
+    return (
+        value
+        if parsed.scheme == "https" and (host == domain or host.endswith("." + domain))
+        else ""
+    )
+
+
+def normalize(value):
+    return " ".join(re.findall(r"\w+", unicodedata.normalize("NFKC", value).casefold()))
+
+
+class PreviewClient:
+    def find(self, artist, track):
+        country = settings.ITUNES_COUNTRY
+        key = "itunes:" + urlencode(
+            {"artist": artist, "track": track, "country": country}
+        )
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        # Shared per-process quota; use a shared cache before scaling to multiple workers.
+        cache.add("itunes:budget", 0, 60)
+        if cache.incr("itunes:budget") > 18:
+            raise ProviderError(
+                "Preview lookup limit reached. Please wait a minute and try again.", 429
+            )
+        data = fetch_json(
+            "https://itunes.apple.com/search",
+            {
+                "term": f"{artist} {track}",
+                "entity": "song",
+                "media": "music",
+                "country": country,
+                "limit": 15,
+            },
+        )
+        result = {"preview": None}
+        for item in data.get("results", []):
+            # Conservative identity match: do not substitute covers or different versions.
+            if normalize(item.get("artistName", "")) != normalize(artist):
+                continue
+            if normalize(item.get("trackName", "")) != normalize(track):
+                continue
+            audio = safe_url(item.get("previewUrl", ""), "mzstatic.com") or safe_url(
+                item.get("previewUrl", ""), "itunes.apple.com"
+            )
+            store = safe_url(item.get("trackViewUrl", ""), "apple.com")
+            if audio and store:
+                store += ("&" if "?" in store else "?") + "app=itunes"
+                result = {"preview": {"url": audio, "store_url": store}}
+                break
+        cache.set(key, result, 3600)
+        return result
