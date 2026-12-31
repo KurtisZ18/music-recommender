@@ -1,7 +1,7 @@
 # Kin
 
 Discover songs through related artists and genres. React + Django, with personal ratings saved in your browser.
-
+https://kurtisz18.github.io/music-recommender/
 ## Local setup
 
 Requires Node 24 and Python 3.11+. Copy `.env.example` to `.env` if it doesn't exist.
